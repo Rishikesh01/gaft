@@ -63,18 +63,20 @@ func (c *ClusterNode) appendEntriesFollower(input rafttypes.AppendEntriesInput) 
 				CommitIndex: commitIndex,
 			}, nil
 		}
+		if input.PrevLogIndex != 0 {
+			appendLog, err := c.persist.ReadLogIndex(input.PrevLogIndex)
+			if err != nil {
+				return nil, err
+			}
 
-		appendLog, err := c.persist.ReadLogIndex(input.PrevLogIndex)
-		if err != nil {
-			return nil, err
-		}
+			if appendLog.Term != input.PrevLogTerm {
+				return &rafttypes.AppendEntiresResponse{
+					Term:        curretTerm,
+					Success:     false,
+					CommitIndex: commitIndex,
+				}, nil
+			}
 
-		if appendLog.Term != input.PrevLogTerm {
-			return &rafttypes.AppendEntiresResponse{
-				Term:        curretTerm,
-				Success:     false,
-				CommitIndex: commitIndex,
-			}, nil
 		}
 	}
 

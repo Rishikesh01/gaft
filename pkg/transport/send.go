@@ -16,7 +16,7 @@ func (r *rpcTransport) rpcCall(member string, method string, args any, reply any
 	if !ok {
 		return fmt.Errorf("unknown member %q", member)
 	}
-	client, err := p.get()
+	client, err := p.get(r.timeout)
 	if err != nil {
 		return err
 	}

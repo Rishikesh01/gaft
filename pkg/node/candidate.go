@@ -35,7 +35,7 @@ func (c *candidate) RequestVoteFromPeers() (map[string]rafttypes.RequestVoteResp
 		return nil, err
 	}
 	if len(clusterMembmers.members) == 1 {
-		return c.campainResult(clusterMembmers, map[string]rafttypes.RequestVoteResponse{}, currentTerm)
+		return c.campainResult(clusterMembmers, map[string]rafttypes.RequestVoteResponse{}, currentTerm, currentTerm, true)
 	}
 
 	voteResponseMap := map[string]rafttypes.RequestVoteResponse{}
@@ -73,7 +73,6 @@ func (c *candidate) RequestVoteFromPeers() (map[string]rafttypes.RequestVoteResp
 	}
 
 	totalResponseCount := 0
-outer:
 	for {
 		select {
 		case <-c.ctx.Done():
@@ -94,43 +93,50 @@ outer:
 			if v.err == nil {
 				voteResponseMap[v.member] = v.vote
 			}
-			if totalResponseCount == len(clusterMembmers.members)-1 {
-				break outer
+			isMajority, heightestTermSeen := c.hasMajority(clusterMembmers, voteResponseMap)
+			if isMajority || totalResponseCount == len(clusterMembmers.members)-1 {
+				return c.campainResult(clusterMembmers, voteResponseMap, currentTerm, heightestTermSeen, isMajority)
 			}
 
 		}
 	}
-
-	return c.campainResult(clusterMembmers, voteResponseMap, currentTerm)
 }
 
-func (c *candidate) campainResult(clusterMembmers *clusterMemberConfig, voteResponseMap map[string]rafttypes.RequestVoteResponse, currentTerm int64) (map[string]rafttypes.RequestVoteResponse, error) {
-	if *c.node.currentRole.Load() != RoleCandidate {
-		return nil, ErrElectionNotWon
-	}
+func (c *candidate) hasMajority(clusterMembers *clusterMemberConfig, voteResponseMap map[string]rafttypes.RequestVoteResponse) (bool, int64) {
 	var (
 		oldMembersCount int
 		newMembersCount int
 		highestTerm     int64
 	)
-	if clusterMembmers.members[c.node.nodeName].state.inNewSet() {
+	if clusterMembers.members[c.node.nodeName].state.inNewSet() {
 		newMembersCount++
 	}
-	if clusterMembmers.members[c.node.nodeName].state.inOldSet() {
+	if clusterMembers.members[c.node.nodeName].state.inOldSet() {
 		oldMembersCount++
 	}
 
 	for member, resp := range voteResponseMap {
-		if resp.Voted && clusterMembmers.members[member].state.inNewSet() {
+		if resp.Voted && clusterMembers.members[member].state.inNewSet() {
 			newMembersCount++
 		}
-		if resp.Voted && clusterMembmers.members[member].state.inOldSet() {
+		if resp.Voted && clusterMembers.members[member].state.inOldSet() {
 			oldMembersCount++
 		}
 
 		if !resp.Voted {
 			highestTerm = max(highestTerm, resp.Term)
 		}
+	}
+
+	if (oldMembersCount < (int(clusterMembers.oldMembers)/2 + 1)) || (newMembersCount < int(clusterMembers.newMembers)/2+1) {
+		return false, highestTerm
+	}
+	return true, highestTerm
+}
+
+func (c *candidate) campainResult(clusterMembmers *clusterMemberConfig, voteResponseMap map[string]rafttypes.RequestVoteResponse, currentTerm int64, highestTerm int64, isMajority bool) (map[string]rafttypes.RequestVoteResponse, error) {
+	if *c.node.currentRole.Load() != RoleCandidate {
+		return nil, ErrElectionNotWon
 	}
 
 	if currentTerm < highestTerm {
@@ -144,7 +150,7 @@ func (c *candidate) campainResult(clusterMembmers *clusterMemberConfig, voteResp
 		return nil, ErrElectionNotWon
 	}
 
-	if (oldMembersCount < (int(clusterMembmers.oldMembers)/2 + 1)) || (newMembersCount < int(clusterMembmers.newMembers)/2+1) {
+	if !isMajority {
 		c.node.currentRole.Store(new(RoleFollower))
 		return nil, ErrElectionNotWon
 	}

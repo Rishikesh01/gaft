@@ -74,16 +74,17 @@ func (r *rpcTransport) Serve() error {
 	}
 }
 
-func (p *peer) get() (*rpc.Client, error) {
+func (p *peer) get(timeout time.Duration) (*rpc.Client, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.client != nil {
 		return p.client, nil
 	}
-	client, err := rpc.Dial("tcp", p.address)
+	netClient, err := net.DialTimeout("tcp", p.address, timeout)
 	if err != nil {
 		return nil, err
 	}
+	client := rpc.NewClient(netClient)
 	p.client = client
 	return client, nil
 }

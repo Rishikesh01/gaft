@@ -293,6 +293,7 @@ func (l *leaderMode) stepDown(term int64) {
 		l.node.log.Error("failed to save vote state", zap.Error(err))
 		return
 	}
+	l.node.votedFor.Store("")
 	l.node.currentTerm.Store(term)
 	l.cancel()
 	l.node.currentRole.Store(new(RoleFollower))

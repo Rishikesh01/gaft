@@ -76,7 +76,7 @@ func NewClusterNode(ctx context.Context, app Application, nodeName string, log z
 	return node
 }
 
-func BootStrapCluster(ctx context.Context, app Application, nodeName string, log zap.SugaredLogger, clusterMember map[string]string, writeTimeout time.Duration, heartBeat time.Duration, maxLogs int) *ClusterNode {
+func BootStrapCluster(ctx context.Context, app Application, nodeName string, log zap.SugaredLogger, clusterMember map[string]string, writeTimeout time.Duration, heartBeat time.Duration) *ClusterNode {
 	node := NewClusterNode(ctx, app, nodeName, log, writeTimeout, heartBeat)
 	node.clusterManager = NewClusterMemberManager(clusterMember)
 	return node

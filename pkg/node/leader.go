@@ -46,6 +46,18 @@ type Waiter struct {
 	Commit chan bool
 }
 
+func (w *Waiter) Wait(timeout time.Duration) (int64, error) {
+	select {
+	case ok := <-w.Commit:
+		if !ok {
+			return 0, ErrRaftCommitFailure
+		}
+		return w.Index, nil
+	case <-time.After(timeout):
+		return 0, ErrProposalTimeOut
+	}
+}
+
 type followerState struct {
 	newAppendEntry chan struct{}
 	matchIndex     atomic.Int64

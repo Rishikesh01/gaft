@@ -30,7 +30,7 @@ type ClusterNode struct {
 	currentRole    atomic.Pointer[NodeRole]
 	clusterManager *clusterMemberManager
 
-	leaderName  string
+	leaderName  atomic.Value
 	currentTerm atomic.Int64
 
 	heartBeatTimeout time.Duration
@@ -56,6 +56,8 @@ type ClusterNode struct {
 	heartBeat    time.Duration
 
 	electionTimer *time.Timer
+
+	proposalChan chan proposalReq
 }
 
 func NewClusterNode(ctx context.Context, app Application, nodeName string, log zap.SugaredLogger, writeTimeout time.Duration, heartBeat time.Duration) *ClusterNode {
@@ -64,14 +66,17 @@ func NewClusterNode(ctx context.Context, app Application, nodeName string, log z
 	node.nextIndexs.Store(1)
 	node.currentRole.Store(new(RoleLearner))
 	node.votedFor.Store("")
+	node.leaderName.Store("")
 	node.writeTimeout = writeTimeout
 	node.heartBeat = heartBeat
 	node.app = app
 
+	node.proposalChan = make(chan proposalReq, 1)
+
 	return node
 }
 
-func BootStrapCluster(ctx context.Context, app Application, nodeName string, log zap.SugaredLogger, clusterMember map[string]string, writeTimeout time.Duration, heartBeat time.Duration) *ClusterNode {
+func BootStrapCluster(ctx context.Context, app Application, nodeName string, log zap.SugaredLogger, clusterMember map[string]string, writeTimeout time.Duration, heartBeat time.Duration, maxLogs int) *ClusterNode {
 	node := NewClusterNode(ctx, app, nodeName, log, writeTimeout, heartBeat)
 	node.clusterManager = NewClusterMemberManager(clusterMember)
 	return node
@@ -117,6 +122,8 @@ func (c *ClusterNode) RunLearner() {
 			return
 		case rpc := <-c.transport.Receiver():
 			c.processRPC(rpc)
+		case p := <-c.proposalChan:
+			c.rejectProposal(p)
 		}
 	}
 }
@@ -133,6 +140,8 @@ func (c *ClusterNode) RunFollower() {
 			return
 		case rpc := <-c.transport.Receiver():
 			c.processRPC(rpc)
+		case p := <-c.proposalChan:
+			c.rejectProposal(p)
 		}
 	}
 }
@@ -152,6 +161,75 @@ func (c *ClusterNode) processRPC(rpc rafttypes.RPC) {
 			c.electionTimer.Reset(c.randomizedElectionTimerDuration())
 		}
 	}
+}
+
+func (c *ClusterNode) ProposeEntry(log [][]byte) *ProposalRsp {
+	if len(log) == 0 {
+		return &ProposalRsp{Err: ErrEmptyProposal}
+	}
+	if *c.currentRole.Load() != RoleLeader {
+		return &ProposalRsp{
+			LeaderAddr: c.leaderAddr(),
+			Err:        ErrCurrentRoleNotLeader,
+			Promise:    nil,
+		}
+	}
+	req := proposalReq{
+		proposalType: rafttypes.LogTypeApplication,
+		data:         log,
+		rsp:          make(chan ProposalRsp, 1),
+	}
+	select {
+	case c.proposalChan <- req:
+	case <-c.ctx.Done():
+		return &ProposalRsp{Err: c.ctx.Err()}
+	}
+	select {
+	case rsp := <-req.rsp:
+		return &rsp
+	case <-c.ctx.Done():
+		return &ProposalRsp{Err: c.ctx.Err()}
+	}
+}
+
+func (c *ClusterNode) ProposeEntryClusterResize(log []byte) *ProposalRsp {
+	if len(log) == 0 {
+		return &ProposalRsp{Err: ErrEmptyProposal}
+	}
+	if *c.currentRole.Load() != RoleLeader {
+		return &ProposalRsp{
+			LeaderAddr: c.leaderAddr(),
+			Err:        ErrCurrentRoleNotLeader,
+			Promise:    nil,
+		}
+	}
+	req := proposalReq{
+		proposalType: rafttypes.LogTypeRaftCluster,
+		data:         [][]byte{log},
+		rsp:          make(chan ProposalRsp, 1),
+	}
+	select {
+	case c.proposalChan <- req:
+	case <-c.ctx.Done():
+		return &ProposalRsp{Err: c.ctx.Err()}
+	}
+	select {
+	case rsp := <-req.rsp:
+		return &rsp
+	case <-c.ctx.Done():
+		return &ProposalRsp{Err: c.ctx.Err()}
+	}
+}
+
+func (c *ClusterNode) rejectProposal(p proposalReq) {
+	p.rsp <- ProposalRsp{
+		LeaderAddr: c.leaderAddr(),
+		Err:        ErrCurrentRoleNotLeader,
+	}
+}
+
+func (c *ClusterNode) leaderAddr() string {
+	return c.clusterManager.getIP(c.leaderName.Load().(string))
 }
 
 func (c *ClusterNode) randomizedElectionTimerDuration() time.Duration {

@@ -77,6 +77,10 @@ func deepCopyMap(cfg *clusterMemberConfig) *clusterMemberConfig {
 	return newCfg
 }
 
+func (c *clusterMemberManager) getIP(nodeName string) string {
+	return c.GetClusterMembers().members[nodeName].ip
+}
+
 func (c *clusterMemberManager) IsResizeInProgress() bool {
 	return c.resizeInProgress.Load()
 }

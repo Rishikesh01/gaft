@@ -6,7 +6,6 @@ import (
 	"io"
 	"math"
 	"slices"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -25,17 +24,16 @@ var (
 	ErrMembersCurrentTermHigher      = errors.New("term of cluster member is higer than leader")
 	ErrAppendEntryMisMatch           = errors.New("append entry failed to successed due to mismatch")
 	ErrResizeInProgress              = errors.New("an resize event is already in progress")
+	ErrEmptyProposal                 = errors.New("proposal has no data")
 )
 
 type leaderMode struct {
 	ctx                 context.Context
 	cancel              context.CancelFunc
 	higherTerm          chan int64
-	mu                  sync.Mutex
 	proposalTimeout     time.Duration
 	pulse               time.Duration
 	waiters             []Waiter
-	newAppend           chan struct{}
 	followerStateChange chan string
 	followerStateMap    map[string]*followerState
 	node                *ClusterNode
@@ -44,8 +42,8 @@ type leaderMode struct {
 }
 
 type Waiter struct {
-	index  int64
-	commit chan bool
+	Index  int64
+	Commit chan bool
 }
 
 type followerState struct {
@@ -55,48 +53,55 @@ type followerState struct {
 	cancel         context.CancelFunc
 }
 
-func (l *leaderMode) ProposeClusterResize(input Proposal) (*appendLogEntriesLeaderRsp, error) {
+func (l *leaderMode) signalReplication() {
+	for member := range l.followerStateMap {
+		select {
+		case <-l.ctx.Done():
+			return
+		case l.followerStateMap[member].newAppendEntry <- struct{}{}:
+		default:
+		}
+	}
+	l.matchIndex()
+}
+
+func (l *leaderMode) proposeClusterResize(input []byte) (appendLogEntriesLeaderRsp, error) {
 	if *l.node.currentRole.Load() != RoleLeader {
-		return nil, ErrCurrentRoleNotLeader
+		return appendLogEntriesLeaderRsp{}, ErrCurrentRoleNotLeader
 	}
 
 	if l.node.clusterManager.IsResizeInProgress() {
-		return nil, ErrResizeInProgress
+		return appendLogEntriesLeaderRsp{}, ErrResizeInProgress
 	}
 
-	waiter, result, err := l.appendLogs([]Proposal{input}, rafttypes.LogTypeRaftCluster)
+	waiter, err := l.appendLogs([][]byte{input}, rafttypes.LogTypeRaftCluster)
 	if err != nil {
-		return result, err
+		return appendLogEntriesLeaderRsp{}, err
 	}
 
-	select {
-	case l.newAppend <- struct{}{}:
-	case <-l.ctx.Done():
-	}
-	return &appendLogEntriesLeaderRsp{
+	l.signalReplication()
+	return appendLogEntriesLeaderRsp{
 		promise: &waiter,
 	}, nil
 }
 
-func (l *leaderMode) ProposeLogEntry(inputs []Proposal) (*appendLogEntriesLeaderRsp, error) {
+func (l *leaderMode) proposeLogEntry(inputs [][]byte) (appendLogEntriesLeaderRsp, error) {
 	if *l.node.currentRole.Load() != RoleLeader {
-		return nil, ErrCurrentRoleNotLeader
+		return appendLogEntriesLeaderRsp{}, ErrCurrentRoleNotLeader
 	}
 
 	if len(inputs) > inputEntriesCap {
-		return nil, ErrProposalInputCapLimitExceeded
+		return appendLogEntriesLeaderRsp{}, ErrProposalInputCapLimitExceeded
 	}
 
-	waiter, result, err := l.appendLogs(inputs, rafttypes.LogTypeApplication)
+	waiter, err := l.appendLogs(inputs, rafttypes.LogTypeApplication)
 	if err != nil {
-		return result, err
+		return appendLogEntriesLeaderRsp{}, err
 	}
 
-	select {
-	case l.newAppend <- struct{}{}:
-	case <-l.ctx.Done():
-	}
-	return &appendLogEntriesLeaderRsp{
+	l.signalReplication()
+
+	return appendLogEntriesLeaderRsp{
 		promise: &waiter,
 	}, nil
 }
@@ -186,20 +191,16 @@ func (l *leaderMode) matchIndex() {
 	default:
 	}
 
-	l.mu.Lock()
-	defer l.mu.Unlock()
 	l.waiters = slices.DeleteFunc(l.waiters, func(w Waiter) bool {
-		if quromState >= w.index {
-			w.commit <- true
+		if quromState >= w.Index {
+			w.Commit <- true
 			return true
 		}
 		return false
 	})
 }
 
-func (l *leaderMode) appendLogs(inputs []Proposal, logType string) (Waiter, *appendLogEntriesLeaderRsp, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+func (l *leaderMode) appendLogs(inputs [][]byte, logType string) (Waiter, error) {
 	nextIndex := l.node.nextIndexs.Load()
 	startIndex := nextIndex
 	appendLogs := make([]*rafttypes.AppendLog, 0, len(inputs))
@@ -207,28 +208,28 @@ func (l *leaderMode) appendLogs(inputs []Proposal, logType string) (Waiter, *app
 		appendLogs = append(appendLogs, &rafttypes.AppendLog{
 			Index: nextIndex,
 			Term:  l.leaderTerm,
-			Data:  inputs[i].Data,
+			Data:  inputs[i],
 			Type:  logType,
 		})
 		nextIndex++
 	}
 	if _, err := l.node.persist.Append(appendLogs...); err != nil {
-		return Waiter{}, nil, err
+		return Waiter{}, err
 	}
 	select {
 	case <-l.ctx.Done():
-		return Waiter{}, nil, ErrRaftCommitFailure
+		return Waiter{}, ErrRaftCommitFailure
 	default:
 		l.node.nextIndexs.CompareAndSwap(startIndex, nextIndex)
 	}
 	waiter := Waiter{
-		index:  nextIndex - 1,
-		commit: make(chan bool, 1),
+		Index:  nextIndex - 1,
+		Commit: make(chan bool, 1),
 	}
 
 	l.waiters = append(l.waiters, waiter)
 
-	return waiter, nil, nil
+	return waiter, nil
 }
 
 func (l *leaderMode) replicationWorker(member string, followerState *followerState, pulse time.Duration) {
@@ -374,25 +375,31 @@ func (l *leaderMode) getAppendEntries(followersMatchIndex int64, leadersNextInde
 func (l *leaderMode) run() {
 	for {
 		select {
+		case p := <-l.node.proposalChan:
+			if p.proposalType == rafttypes.LogTypeApplication {
+				result, err := l.proposeLogEntry(p.data)
+				p.rsp <- ProposalRsp{
+					LeaderAddr: l.node.leaderAddr(),
+					Err:        err,
+					Promise:    result.promise,
+				}
+				continue
+			}
+			result, err := l.proposeClusterResize(p.data[0])
+			p.rsp <- ProposalRsp{
+				LeaderAddr: l.node.leaderAddr(),
+				Err:        err,
+				Promise:    result.promise,
+			}
 		case rpc := <-l.node.transport.Receiver():
 			l.processRPC(rpc)
 		case term := <-l.higherTerm:
 			l.stepDown(term)
 		case <-l.ctx.Done():
-			l.mu.Lock()
-			defer l.mu.Unlock()
 			for _, waiter := range l.waiters {
-				waiter.commit <- false
+				waiter.Commit <- false
 			}
 			return
-		case <-l.newAppend:
-			for member := range l.followerStateMap {
-				select {
-				case l.followerStateMap[member].newAppendEntry <- struct{}{}:
-				default:
-				}
-			}
-			l.matchIndex()
 		case <-l.followerStateChange:
 			l.matchIndex()
 
@@ -415,15 +422,14 @@ func newLeader(node *ClusterNode, leaderInitialData map[string]rafttypes.Request
 		return nil
 	}
 	node.nextIndexs.Add(1)
+	node.leaderName.Store(node.nodeName)
 
 	leader := &leaderMode{
 		ctx:                 ctx,
 		cancel:              cancel,
-		mu:                  sync.Mutex{},
 		proposalTimeout:     node.writeTimeout,
 		pulse:               node.heartBeat,
 		waiters:             make([]Waiter, 0, 100),
-		newAppend:           make(chan struct{}, 1),
 		followerStateChange: make(chan string, totalFollowers),
 		followerStateMap:    map[string]*followerState{},
 		leaderTerm:          node.currentTerm.Load(),

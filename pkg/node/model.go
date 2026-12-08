@@ -1,17 +1,17 @@
 package node
 
-import "github.com/Rishikesh01/gaft/pkg/rafttypes"
-
 type appendLogEntriesLeaderRsp struct {
 	promise *Waiter
 }
 
-type Proposal struct {
-	RequestID string
-	Data      []byte
+type proposalReq struct {
+	proposalType string
+	data         [][]byte
+	rsp          chan ProposalRsp
 }
 
-type ProposeClusterResize struct {
-	RequestID string
-	Data      []rafttypes.RaftClusterState
+type ProposalRsp struct {
+	LeaderAddr string
+	Err        error
+	Promise    *Waiter
 }

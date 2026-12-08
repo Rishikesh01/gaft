@@ -88,6 +88,8 @@ func (c *candidate) RequestVoteFromPeers() (map[string]rafttypes.RequestVoteResp
 				c.cancel()
 				return nil, ErrElectionNotWon
 			}
+		case p := <-c.node.proposalChan:
+			c.node.rejectProposal(p)
 		case v := <-voteRespChan:
 			totalResponseCount++
 			if v.err == nil {

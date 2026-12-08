@@ -54,6 +54,7 @@ func (c *ClusterNode) appendEntriesFollower(input rafttypes.AppendEntriesInput) 
 		}
 		curretTerm = c.currentTerm.Load()
 	}
+	c.leaderName.Store(input.LeaderName)
 
 	if c.nextIndexs.Load()-1 != 0 || input.PrevLogIndex != 0 {
 		if input.PrevLogIndex > c.nextIndexs.Load()-1 {
